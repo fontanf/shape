@@ -986,26 +986,112 @@ std::vector<ElementPos> compute_arcs_next(
     std::vector<ElementPos> arcs_next(graph.arcs.size(), -1);
     for (NodeId node_id = 0; node_id < (NodeId)graph.nodes.size(); ++node_id) {
         BooleanOperationNode& node = graph.nodes[node_id];
-        LengthDbl l = std::numeric_limits<LengthDbl>::infinity();
+
+        // Build the cycle of the arcs around this node, in anticlockwise
+        // order.
+        //
+        // Consider a circle centered at the node. If each arc crosses it
+        // exactly once, and the arcs don't intersect inside it, then the
+        // points where they cross it are in the same cyclic order as the
+        // arcs. The arcs don't intersect before their ends, otherwise they
+        // would have been split at their intersection. A line segment
+        // crosses the circle exactly once if its radius is smaller than its
+        // length. A circular arc moves away from its start until the
+        // antipode, then back towards its end, so it crosses the circle
+        // exactly once if its radius is smaller than the distance between
+        // its start and its end.
+        //
+        // The arcs are inserted one by one in the cycle, between the two
+        // consecutive arcs which surround them. This is decided from the
+        // angles between two arcs, each measured on the circle whose radius
+        // is half the smallest safe radius of the two arcs. Using a circle
+        // as large as possible matters: on a circle within the tolerance,
+        // the numerical errors (e.g. on the recomputed center of an arc)
+        // could decide the order of two tangent arcs instead of their
+        // curvatures. So the radius isn't limited by the shortest arc of the
+        // node, but only by the shortest of the two arcs compared.
+        auto safe_radius = [&splitted_elements](ElementPos arc_id)
+        {
+            const ShapeElement& element = splitted_elements[arc_id].element;
+            if (element.orientation == ShapeElementOrientation::Full)
+                return element.radius();
+            return distance(element.start, element.end);
+        };
+        // Vector from the node to the point where the arc crosses the circle
+        // of radius 'radius' centered at the node.
+        auto crossing_vector = [&splitted_elements](
+                ElementPos arc_id,
+                LengthDbl radius)
+        {
+            const ShapeElement& element = splitted_elements[arc_id].element;
+            if (element.type == ShapeElementType::LineSegment)
+                return radius * normalize(element.end - element.start);
+            LengthDbl element_radius = element.radius();
+            Angle angle = 2 * std::asin((std::min)(1.0, radius / (2 * element_radius)));
+            if (element.orientation == ShapeElementOrientation::Clockwise)
+                angle = -angle;
+            return element.start.rotate_radians(element.center, angle) - element.start;
+        };
+        // Anticlockwise angle from 'vector_1' to 'vector_2', in [0, 2 pi).
+        auto anticlockwise_angle = [](
+                const Point& vector_1,
+                const Point& vector_2)
+        {
+            Angle angle = std::atan2(
+                    vector_1.x * vector_2.y - vector_1.y * vector_2.x,
+                    vector_1.x * vector_2.x + vector_1.y * vector_2.y);
+            if (angle < 0)
+                angle += 2 * M_PI;
+            return angle;
+        };
+        // Anticlockwise angle around the node from arc 'arc_1_id' to arc
+        // 'arc_2_id', on the circle whose radius is half the smallest safe
+        // radius of the two arcs.
+        auto arcs_angle = [&safe_radius, &crossing_vector, &anticlockwise_angle](
+                ElementPos arc_1_id,
+                ElementPos arc_2_id)
+        {
+            LengthDbl radius = (std::min)(
+                    safe_radius(arc_1_id),
+                    safe_radius(arc_2_id)) / 2;
+            return anticlockwise_angle(
+                    crossing_vector(arc_1_id, radius),
+                    crossing_vector(arc_2_id, radius));
+        };
+        // Whether, going anticlockwise around the node from arc 'arc_1_id',
+        // arc 'arc_id' comes before arc 'arc_2_id'.
+        //
+        // Going anticlockwise from arc 1 to arc, then to arc 2, then back to
+        // arc 1 makes one turn if arc is between arc 1 and arc 2, and two
+        // turns otherwise. Only angles between two arcs are used, each on
+        // the circle of its own pair of arcs: the decision doesn't depend on
+        // the order of arc 1 and arc 2 on a smaller circle, which could be
+        // within the tolerance because of a third, short arc.
+        auto is_between = [&arcs_angle](
+                ElementPos arc_1_id,
+                ElementPos arc_id,
+                ElementPos arc_2_id)
+        {
+            Angle angle = arcs_angle(arc_1_id, arc_id)
+                + arcs_angle(arc_id, arc_2_id)
+                + arcs_angle(arc_2_id, arc_1_id);
+            return angle < 3 * M_PI;
+        };
+        std::vector<ElementPos> cycle;
         for (ElementPos arc_id: node.successors) {
-            const SplittedElement& splitted_element = splitted_elements[arc_id];
-            l = (std::min)(l, splitted_element.element.length());
+            ElementPos insertion_pos = cycle.size();
+            if (cycle.size() >= 2) {
+                for (ElementPos pos = 0; pos < (ElementPos)cycle.size(); ++pos) {
+                    ElementPos pos_next = (pos + 1) % cycle.size();
+                    if (is_between(cycle[pos], arc_id, cycle[pos_next])) {
+                        insertion_pos = pos + 1;
+                        break;
+                    }
+                }
+            }
+            cycle.insert(cycle.begin() + insertion_pos, arc_id);
         }
-        l /= 2;
-        // Sort the arcs at this node by angle.
-        std::sort(
-                node.successors.begin(),
-                node.successors.end(),
-                [&l, &splitted_elements](
-                    ElementPos arc_1_id,
-                    ElementPos arc_2_id)
-                {
-                    const SplittedElement& splitted_element_1 = splitted_elements[arc_1_id];
-                    const SplittedElement& splitted_element_2 = splitted_elements[arc_2_id];
-                    const Point& p1 = splitted_element_1.element.point(l) - splitted_element_1.element.start;
-                    const Point& p2 = splitted_element_2.element.point(l) - splitted_element_2.element.start;
-                    return strictly_lesser_angle(p1, p2);
-                });
+        node.successors = cycle;
         // Update arcs_next.
         ElementPos arc_prev_id = node.successors.back();
 #ifdef BOOLEAN_OPERATIONS_ENABLE_DEBUG
